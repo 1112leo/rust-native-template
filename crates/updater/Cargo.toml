@@ -1,0 +1,8 @@
+[package]
+name = "native-app-updater"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+native-app-update = { path = "../update", features = ["https"] }
+semver = "1"

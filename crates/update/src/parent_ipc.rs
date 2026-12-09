@@ -1,0 +1,126 @@
+//! Observe the original resident's actual process exit before replacing files.
+//! No PID is signaled or killed: shutdown is requested via the private pipe.
+use std::{io, time::Duration};
+
+const EXIT_LIMIT: Duration = Duration::from_secs(20);
+
+#[cfg(windows)]
+mod platform {
+    use super::*;
+    use std::ffi::c_void;
+    type Handle = *mut c_void;
+    const SYNCHRONIZE: u32 = 0x00100000;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
+        fn WaitForSingleObject(handle: Handle, millis: u32) -> u32;
+        fn CloseHandle(handle: Handle) -> i32;
+    }
+    pub struct Watch(Handle);
+    impl Watch {
+        pub fn open(pid: u32) -> io::Result<Self> {
+            let handle = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
+            if handle.is_null() { Err(io::Error::last_os_error()) } else { Ok(Self(handle)) }
+        }
+        pub fn wait(&self, timeout: Duration) -> io::Result<()> {
+            let millis = timeout.as_millis().min((u32::MAX - 1) as u128) as u32;
+            match unsafe { WaitForSingleObject(self.0, millis) } {
+                0 => Ok(()),
+                258 => Err(io::Error::new(io::ErrorKind::TimedOut, "resident exit timeout")),
+                _ => Err(io::Error::last_os_error()),
+            }
+        }
+    }
+    impl Drop for Watch {
+        fn drop(&mut self) { unsafe { CloseHandle(self.0); } }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod platform {
+    use super::*;
+    use std::{os::fd::{AsRawFd, FromRawFd, OwnedFd}, ptr};
+    pub struct Watch(OwnedFd);
+    impl Watch {
+        pub fn open(pid: u32) -> io::Result<Self> {
+            let fd = unsafe { libc::kqueue() };
+            if fd < 0 { return Err(io::Error::last_os_error()); }
+            let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+            // Register before requesting shutdown, so even a very fast exit is observed.
+            let event = libc::kevent {
+                ident: pid as libc::uintptr_t, filter: libc::EVFILT_PROC,
+                flags: libc::EV_ADD | libc::EV_ENABLE | libc::EV_ONESHOT,
+                fflags: libc::NOTE_EXIT, data: 0, udata: ptr::null_mut(),
+            };
+            if unsafe { libc::kevent(fd.as_raw_fd(), &event, 1, ptr::null_mut(), 0, ptr::null()) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self(fd))
+        }
+        pub fn wait(&self, timeout: Duration) -> io::Result<()> {
+            let mut event: libc::kevent = unsafe { std::mem::zeroed() };
+            let time = libc::timespec {
+                tv_sec: timeout.as_secs() as libc::time_t,
+                tv_nsec: timeout.subsec_nanos() as _,
+            };
+            let n = unsafe { libc::kevent(self.0.as_raw_fd(), ptr::null(), 0, &mut event, 1, &time) };
+            if n < 0 { return Err(io::Error::last_os_error()); }
+            if n == 0 { return Err(io::Error::new(io::ErrorKind::TimedOut, "resident exit timeout")); }
+            if event.flags & libc::EV_ERROR != 0 || event.fflags & libc::NOTE_EXIT == 0 {
+                return Err(io::Error::other("unexpected process event"));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Must be created by the trusted updater while its original parent is alive.
+/// The supplied PID comes from the original resident's private child launch.
+/// Windows holds the process object, not a later PID lookup; macOS additionally
+/// verifies the actual parent PID and registers a NOTE_EXIT event before stop.
+pub struct ParentExit(platform::Watch);
+impl ParentExit {
+    pub fn open(pid: u32) -> io::Result<Self> {
+        if pid == 0 || pid == std::process::id() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid resident PID"));
+        }
+        #[cfg(target_os = "macos")]
+        if unsafe { libc::getppid() } as u32 != pid {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "not the original parent"));
+        }
+        Ok(Self(platform::Watch::open(pid)?))
+    }
+
+    /// Only call while holding the exclusive startup gate, after verification.
+    /// A broken pipe or exit timeout aborts installation rather than force-kill.
+    pub fn request(self, output: impl io::Write) -> io::Result<()> {
+        native_app_lifecycle::stop_ipc::write_stop(output)?;
+        self.0.wait(EXIT_LIMIT)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::{Command, Stdio};
+
+    #[test]
+    #[ignore = "subprocess fixture"]
+    fn exit_fixture() {
+        native_app_lifecycle::stop_ipc::read_stop(io::stdin().lock()).unwrap();
+    }
+
+    #[test]
+    fn request_waits_for_real_exit() {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "parent_ipc::tests::exit_fixture"])
+            .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        let watch = platform::Watch::open(child.id()).unwrap();
+        assert_eq!(watch.wait(Duration::from_millis(20)).unwrap_err().kind(), io::ErrorKind::TimedOut);
+        let result = ParentExit(watch).request(child.stdin.take().unwrap());
+        if result.is_err() { let _ = child.kill(); }
+        let status = child.wait().unwrap();
+        result.unwrap();
+        assert!(status.success());
+    }
+}
