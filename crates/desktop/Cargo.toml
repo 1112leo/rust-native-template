@@ -1,0 +1,12 @@
+[package]
+name = "native-app-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+native-app-core = { path = "../core" }
+native-app-lifecycle = { path = "../lifecycle" }
+
+[build-dependencies]
+cc = "1"
