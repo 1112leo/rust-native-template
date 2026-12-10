@@ -2,6 +2,7 @@
 
 extern int native_update_start(void);
 extern int native_update_poll(void);
+extern int native_startup_update(void);
 extern int native_update_cancel(void);
 extern int native_window_ready(void);
 
@@ -83,6 +84,8 @@ int native_app_native_run(void) {
         [window makeKeyAndOrderFront:nil];
         [app activateIgnoringOtherApps:YES];
         if (native_window_ready() != 0) return 2;
+        int startup = native_startup_update();
+        if (startup >= 0) [delegate showResult:startup];
         [app run];
         return 0;
     }

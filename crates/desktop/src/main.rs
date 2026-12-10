@@ -21,6 +21,7 @@ mod native {
     thread_local! {
         static UPDATE: RefCell<UpdateCheck> = RefCell::new(UpdateCheck::default());
         static HANDOFF: Cell<bool> = const { Cell::new(false) };
+        static STARTUP_UPDATE: Cell<bool> = const { Cell::new(false) };
     }
 
     unsafe extern "C" { fn native_app_native_run() -> i32; }
@@ -28,6 +29,12 @@ mod native {
     #[no_mangle]
     extern "C" fn native_update_start() -> i32 {
         UPDATE.with(|u| u.borrow_mut().start())
+    }
+
+    // The one startup check is opt-in, and a replacement never checks again.
+    #[no_mangle]
+    extern "C" fn native_startup_update() -> i32 {
+        if STARTUP_UPDATE.with(|flag| flag.replace(false)) { native_update_start() } else { -1 }
     }
 
     #[no_mangle]
@@ -61,6 +68,7 @@ mod native {
         #[cfg(windows)]
         if !handoff { super::update_check::cleanup_update_copy(); }
         HANDOFF.with(|flag| flag.set(handoff));
+        STARTUP_UPDATE.with(|flag| flag.set(!handoff && option_env!("NATIVE_UPDATE_ON_LAUNCH") == Some("1")));
         let result = unsafe { native_app_native_run() };
         if native_update_cancel() != 0 { return Err(io::Error::other("worker termination failed")); }
         Ok(result)

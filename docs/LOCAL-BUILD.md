@@ -7,6 +7,7 @@ No GitHub Actions workflows are installed. Run on your own Windows x64 and Apple
 3. Launch `native-app-desktop`; check duplicate launch rejection, window close, explicit update cancellation and idle CPU usage.
 4. Package using `powershell -File packaging/windows/package.ps1` or `bash packaging/macos/package.sh`. Optional ICO path: NATIVE_WINDOWS_ICON. Optional ICNS path: NATIVE_MACOS_ICON. NATIVE_MACOS_SIGN_IDENTITY selects Developer ID signing; the default is ad-hoc and is not publisher authentication. Sign Windows EXE locally with your own Authenticode identity if needed.
 5. Configure updates at build time:
+   - NATIVE_UPDATE_ON_LAUNCH=1: optional one-shot startup check, disabled by default.
    - NATIVE_APP_DATA_NAME: unique local application directory name.
    - NATIVE_RELEASE_ROOT: your GitHub release root (https://github.com/OWNER/REPO/releases).
    - NATIVE_UPDATE_PUBLIC_KEY: 64 hex digits of the release Ed25519 public key, not its private seed.

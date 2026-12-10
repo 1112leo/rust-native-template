@@ -4,6 +4,7 @@
 
 extern int native_update_start(void);
 extern int native_update_poll(void);
+extern int native_startup_update(void);
 extern int native_update_cancel(void);
 extern int native_window_ready(void);
 
@@ -88,6 +89,8 @@ int native_app_native_run(void) {
     ShowWindow(window, SW_SHOW);
     UpdateWindow(window);
     if (native_window_ready() != 0) { DestroyWindow(window); return 2; }
+    int startup = native_startup_update();
+    if (startup >= 0) show_result(window, startup);
     MSG msg;
     int status;
     while ((status = GetMessageW(&msg, NULL, 0, 0)) > 0) {
