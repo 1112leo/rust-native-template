@@ -7,20 +7,30 @@ const EXIT_LIMIT: Duration = Duration::from_secs(20);
 #[cfg(windows)]
 mod platform {
     use super::*;
-    use std::ffi::c_void;
+    use std::{ffi::{c_void, OsString}, os::windows::ffi::OsStringExt, path::PathBuf};
     type Handle = *mut c_void;
     const SYNCHRONIZE: u32 = 0x00100000;
+    const QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     #[link(name = "kernel32")]
     extern "system" {
         fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
         fn WaitForSingleObject(handle: Handle, millis: u32) -> u32;
         fn CloseHandle(handle: Handle) -> i32;
+        fn QueryFullProcessImageNameW(handle: Handle, flags: u32, path: *mut u16, length: *mut u32) -> i32;
     }
     pub struct Watch(Handle);
     impl Watch {
         pub fn open(pid: u32) -> io::Result<Self> {
-            let handle = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
+            let handle = unsafe { OpenProcess(SYNCHRONIZE | QUERY_LIMITED_INFORMATION, 0, pid) };
             if handle.is_null() { Err(io::Error::last_os_error()) } else { Ok(Self(handle)) }
+        }
+        pub fn executable(&self) -> io::Result<PathBuf> {
+            let mut path = vec![0u16; 32768];
+            let mut len = path.len() as u32;
+            if unsafe { QueryFullProcessImageNameW(self.0, 0, path.as_mut_ptr(), &mut len) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(PathBuf::from(OsString::from_wide(&path[..len as usize])))
         }
         pub fn wait(&self, timeout: Duration) -> io::Result<()> {
             let millis = timeout.as_millis().min((u32::MAX - 1) as u128) as u32;
@@ -89,6 +99,13 @@ impl ParentExit {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "not the original parent"));
         }
         Ok(Self(platform::Watch::open(pid)?))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn verify_executable(&self, expected: &std::path::Path) -> io::Result<()> {
+        if self.0.executable()?.canonicalize()? == expected { Ok(()) } else {
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "update parent executable does not match"))
+        }
     }
 
     /// Only call while holding the exclusive startup gate, after verification.

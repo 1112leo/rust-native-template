@@ -1,13 +1,21 @@
 //! Fail-closed release verification and bounded staging. Trial execution is opt-in and requires a platform policy.
 pub mod download;
+pub mod publisher;
 pub mod transaction;
 pub mod trial;
+pub mod product_layout;
+#[cfg(test)]
+mod product_layout_transaction_tests;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod standalone_install;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod resident_restart;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod parent_ipc;
+#[cfg(all(any(windows, target_os = "macos"), feature = "https"))]
+pub mod product_install;
+#[cfg(all(any(windows, target_os = "macos"), feature = "https"))]
+mod install_integrity;
 #[cfg(windows)]
 pub use standalone_install as windows_install;
 use ed25519_dalek::{Signature, VerifyingKey};

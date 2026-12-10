@@ -27,12 +27,13 @@ pub fn host_target() -> String {
     format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
 }
 
-fn terminate(child: &mut Child) {
-    // This runner expects a cooperative standalone self-test with no descendants.
-    if child.kill().is_ok() {
-        let _ = child.wait();
-    } else {
-        let _ = child.try_wait();
+fn terminate(child: &mut Child) -> Result<(), TrialError> {
+    // Do not claim a timeout/recoverable failure until the child is reaped.
+    if matches!(child.try_wait(), Ok(Some(_))) { return Ok(()); }
+    match child.kill() {
+        Ok(()) => child.wait().map(|_| ()).map_err(|_| TrialError::Process),
+        Err(_) if matches!(child.try_wait(), Ok(Some(_))) => Ok(()),
+        Err(_) => Err(TrialError::Process),
     }
 }
 
@@ -42,11 +43,11 @@ pub(crate) fn wait(child: &mut Child, limit: Duration) -> Result<(), TrialError>
         match child.try_wait() {
             Ok(Some(status)) if status.success() => return Ok(()),
             Ok(Some(_)) => return Err(TrialError::Failed),
-            Err(_) => { terminate(child); return Err(TrialError::Process); }
+            Err(_) => { terminate(child)?; return Err(TrialError::Process); }
             Ok(None) => (),
         }
         if start.elapsed() >= limit {
-            terminate(child);
+            terminate(child)?;
             return Err(TrialError::Timeout);
         }
         // Only while an explicit trial is running; no idle background polling.
@@ -91,7 +92,13 @@ fn probe(
         .current_dir(dir.path())
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
         .spawn().map_err(|_| TrialError::Spawn)?;
-    wait(&mut child, LIMIT)
+    let result = wait(&mut child, LIMIT);
+    if matches!(&result, Err(TrialError::Process)) {
+        // The process may still be using these files. Leave the private trial
+        // directory for stopped maintenance rather than deleting it on drop.
+        let _ = dir.keep();
+    }
+    result
 }
 
 /// Prepare and probe a standalone candidate. A successful probe leaves the
@@ -110,6 +117,7 @@ pub fn prepare_and_probe(
     let version = store.prepare(staged).map_err(TrialError::Transaction)?;
     match probe(store, staged, verify_platform) {
         Ok(()) => Ok(version),
+        Err(TrialError::Process) => Err(TrialError::Process), // unknown process state: keep pending
         Err(error) => {
             store.recover().map_err(TrialError::Recovery)?;
             Err(error)

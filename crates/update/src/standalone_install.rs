@@ -32,9 +32,9 @@ pub const RESIDENT_APP: &str = if cfg!(windows) { "native-app-desktop.exe" } els
 pub const RESIDENT_BACKUP: &str = if cfg!(windows) { "native-app-desktop.previous.exe" } else { "native-app-desktop.previous" };
 
 #[derive(Clone, Copy)]
-struct Layout { app: &'static str, backup: &'static str, resident: bool }
-const CLI: Layout = Layout { app: APP, backup: BACKUP, resident: false };
-const RESIDENT: Layout = Layout { app: RESIDENT_APP, backup: RESIDENT_BACKUP, resident: true };
+struct Layout<'a> { app: &'a str, backup: &'a str, resident: bool }
+const CLI: Layout<'static> = Layout { app: APP, backup: BACKUP, resident: false };
+const RESIDENT: Layout<'static> = Layout { app: RESIDENT_APP, backup: RESIDENT_BACKUP, resident: true };
 
 const LIMIT: Duration = Duration::from_secs(10);
 
@@ -96,7 +96,7 @@ pub fn recover_interrupted(store: &UpdateStore) -> Result<bool, InstallError> {
     recover_layout(store, CLI)
 }
 
-fn recover_layout(store: &UpdateStore, layout: Layout) -> Result<bool, InstallError> {
+fn recover_layout(store: &UpdateStore, layout: Layout<'_>) -> Result<bool, InstallError> {
     if store.is_resident() != layout.resident { return Err(InstallError::WrongJournal); }
     let root = store.root();
     let app = root.join(layout.app);
@@ -129,7 +129,7 @@ fn replace_and_probe(
     store: &UpdateStore,
     staged: &mut StagedUpdate,
     verify_platform: &impl Fn(&Path) -> io::Result<()>,
-    layout: Layout,
+    layout: Layout<'_>,
 ) -> Result<(), InstallError> {
     let root = store.root();
     let app = root.join(layout.app);
@@ -192,6 +192,9 @@ pub fn install_stopped_cli(
     let version = prepare_and_probe(store, staged, &verify_platform)
         .map_err(InstallError::Trial)?;
     if let Err(error) = replace_and_check(store, staged, &verify_platform) {
+        if matches!(error, InstallError::Trial(TrialError::Process)) {
+            return Err(InstallError::RecoveryFailed);
+        }
         recover_interrupted(store).map_err(|_| InstallError::RecoveryFailed)?;
         return Err(error);
     }
@@ -216,24 +219,38 @@ pub fn install_stopped_resident(
     staged: &mut StagedUpdate,
     verify_platform: impl Fn(&Path) -> io::Result<()>,
 ) -> Result<(Version, Child), InstallError> {
-    if !store.is_resident() { return Err(InstallError::WrongJournal); }
-    let app = store.root().join(RESIDENT.app);
+    install_stopped_desktop_layout(store, staged, &verify_platform, RESIDENT)
+}
+
+// Shared standalone transaction implementation. Product paths must be bound
+// to a dedicated trusted journal by the future foreground installer.
+fn install_stopped_desktop_layout(
+    store: &UpdateStore,
+    staged: &mut StagedUpdate,
+    verify_platform: &impl Fn(&Path) -> io::Result<()>,
+    layout: Layout<'_>,
+) -> Result<(Version, Child), InstallError> {
+    if !store.is_resident() || !layout.resident { return Err(InstallError::WrongJournal); }
+    let app = store.root().join(layout.app);
     if store.status().map_err(InstallError::Transaction)?.pending.is_some()
-        || exists_regular(&store.root().join(RESIDENT.backup))? {
+        || exists_regular(&store.root().join(layout.backup))? {
         return Err(InstallError::RecoveryRequired);
     }
     regular(&app)?;
     verify_platform(&app).map_err(|_| InstallError::PlatformRejected)?;
-    let version = prepare_and_probe(store, staged, &verify_platform).map_err(InstallError::Trial)?;
-    if let Err(error) = replace_and_probe(store, staged, &verify_platform, RESIDENT) {
-        recover_stopped_resident(store).map_err(|_| InstallError::RecoveryFailed)?;
+    let version = prepare_and_probe(store, staged, verify_platform).map_err(InstallError::Trial)?;
+    if let Err(error) = replace_and_probe(store, staged, verify_platform, layout) {
+        if matches!(error, InstallError::Trial(TrialError::Process)) {
+            return Err(InstallError::RecoveryFailed);
+        }
+        recover_layout(store, layout).map_err(|_| InstallError::RecoveryFailed)?;
         return Err(error);
     }
     let mut child = match resident_restart::launch(&app, &version) {
         Ok(child) => child,
         Err(RestartError::Process) => return Err(InstallError::RecoveryFailed),
         Err(error) => {
-            recover_stopped_resident(store).map_err(|_| InstallError::RecoveryFailed)?;
+            recover_layout(store, layout).map_err(|_| InstallError::RecoveryFailed)?;
             return Err(InstallError::Restart(error));
         }
     };
@@ -243,14 +260,14 @@ pub fn install_stopped_resident(
             Ok(status) if status.active == version && status.pending.is_none() => (),
             _ => {
                 resident_restart::stop(&mut child).map_err(|_| InstallError::RecoveryFailed)?;
-                recover_stopped_resident(store).map_err(|_| InstallError::RecoveryFailed)?;
+                recover_layout(store, layout).map_err(|_| InstallError::RecoveryFailed)?;
                 return Err(InstallError::RecoveryFailed);
             }
         }
     }
     // The commit succeeded. If cleanup fails, retain backup for the next
     // stopped maintenance run; do not kill a successfully activated resident.
-    let _ = fs::remove_file(store.root().join(RESIDENT.backup));
+    let _ = fs::remove_file(store.root().join(layout.backup));
     Ok((version, child))
 }
 
@@ -299,7 +316,7 @@ pub fn install_exclusive_resident(
         Ok((version, child)) => Ok(HandoffOutcome::Updated(version, child)),
         Err(error) => {
             // Never launch a binary when the transaction/child state is ambiguous.
-            if matches!(&error, InstallError::RecoveryFailed | InstallError::RecoveryRequired) {
+            if matches!(&error, InstallError::RecoveryFailed | InstallError::RecoveryRequired | InstallError::Trial(TrialError::Process)) {
                 return Err(HandoffError::Install(error));
             }
             let status = store.status().map_err(|_| HandoffError::RestoreFailed)?;
@@ -340,4 +357,90 @@ pub fn probe_parent_handoff(parent: crate::parent_ipc::ParentExit, version: &Ver
     parent.request(io::stdout().lock())?;
     if !gate.stopped()? { return Err(io::Error::other("resident still owns lock")); }
     resident_restart::launch(&app, version).map_err(|e| io::Error::other(format!("restart failed: {e:?}")))
+}
+
+#[cfg(test)]
+mod renamed_install_tests {
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+    use sha2::{Digest, Sha256};
+
+    fn fixture(root: &Path) -> Vec<u8> {
+        let exe = root.join(if cfg!(windows) { "fixture.exe" } else { "fixture" });
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/resident.rs");
+        let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+        assert!(Command::new(rustc).arg(source).arg("-o").arg(&exe).status().unwrap().success());
+        fs::read(exe).unwrap()
+    }
+
+    fn candidate(bytes: &[u8], version: &Version) -> StagedUpdate {
+        let key = SigningKey::from_bytes(&[7;32]); // local fixture only
+        let target = crate::trial::host_target();
+        let hash = format!("{:x}",Sha256::digest(bytes));
+        let manifest = format!(r#"{{"schema":1,"version":"{version}","assets":[{{"target":"{target}","filename":"fixture.exe","bytes":{},"sha256":"{hash}"}}]}}"#,bytes.len());
+        let sig = key.sign(manifest.as_bytes()).to_bytes();
+        let asset = crate::select(manifest.as_bytes(),&sig,&key.verifying_key().to_bytes(),&Version::new(0,0,1),&target).unwrap().unwrap();
+        crate::download::stage(asset,bytes).unwrap()
+    }
+
+    #[test]
+    fn renamed_standalone_uses_real_replace_restart_and_rollback() {
+        let root = tempfile::tempdir().unwrap();
+        let bytes = fixture(root.path());
+        let app_name = if cfg!(windows) { "User Renamed Native.EXE" } else { "User Renamed Native" };
+        let layout = Layout { app: app_name, backup: "previous-fixture.exe", resident:true };
+        let app = root.path().join(layout.app);
+        let backup = root.path().join(layout.backup);
+        let baseline = Version::new(0,0,1);
+        let old = b"previous fixture";
+        fs::write(&app,old).unwrap();
+        let store = UpdateStore::open_resident(root.path(),&baseline).unwrap();
+        let policy = |_: &Path| Ok(()); // local signed fixture, not a production publisher policy
+
+        // Reject before trial, leave installed bytes and journal unchanged.
+        let reject = |_: &Path| Err(io::Error::other("fixture publisher rejected"));
+        assert!(matches!(install_stopped_desktop_layout(&store,&mut candidate(&bytes,&Version::new(0,0,2)),&reject,layout),Err(InstallError::PlatformRejected)));
+        assert_eq!(fs::read(&app).unwrap(),old);
+        assert!(store.status().unwrap().pending.is_none());
+
+        // Real fixture process intentionally refuses the readiness handshake.
+        assert!(matches!(install_stopped_desktop_layout(&store,&mut candidate(&bytes,&Version::new(0,0,3)),&policy,layout),Err(InstallError::Restart(_))));
+        assert_eq!(fs::read(&app).unwrap(),old);
+        assert_eq!(store.status().unwrap().active,baseline);
+        assert!(!backup.exists());
+
+        let next = Version::new(0,0,2);
+        let (version,mut child) = install_stopped_desktop_layout(&store,&mut candidate(&bytes,&next),&policy,layout).unwrap();
+        let running = child.try_wait().unwrap().is_none();
+        resident_restart::stop(&mut child).unwrap();
+        assert!(running);
+        assert_eq!(version,next);
+        assert_eq!(fs::read(&app).unwrap(),bytes);
+        assert_eq!(store.status().unwrap().active,next);
+        assert!(store.status().unwrap().pending.is_none());
+        assert!(!backup.exists());
+        assert!(!root.path().join(RESIDENT_APP).exists());
+    }
+
+    #[test]
+    fn interrupted_backup_restores_named_fixture_before_clearing_journal() {
+        let root = tempfile::tempdir().unwrap();
+        let layout = Layout { app:"Renamed.exe",backup:"previous.exe",resident:true };
+        let app = root.path().join(layout.app);
+        let backup = root.path().join(layout.backup);
+        let baseline = Version::new(0,0,1);
+        fs::write(&app,b"old").unwrap();
+        let store = UpdateStore::open_resident(root.path(),&baseline).unwrap();
+        store.prepare(&mut candidate(b"new",&Version::new(0,0,2))).unwrap();
+        fs::rename(&app,&backup).unwrap();
+        fs::write(&app,b"new").unwrap();
+        drop(store);
+        let store = UpdateStore::open_resident(root.path(),&baseline).unwrap();
+        assert!(recover_layout(&store,layout).unwrap());
+        assert_eq!(fs::read(&app).unwrap(),b"old");
+        assert_eq!(store.status().unwrap().active,baseline);
+        assert!(store.status().unwrap().pending.is_none());
+        assert!(!backup.exists());
+        assert!(!recover_layout(&store,layout).unwrap());
+    }
 }

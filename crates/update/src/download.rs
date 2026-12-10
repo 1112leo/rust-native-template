@@ -80,11 +80,22 @@ pub fn stage(asset: VerifiedAsset, mut reader: impl Read) -> Result<StagedUpdate
 }
 
 // Kept private: tests can inject a transport, production always uses fixed URLs.
+#[cfg(test)]
 fn fetch_with(
+    get: impl FnMut(&str) -> Result<Box<dyn Read>, DownloadError>,
+    trusted_key: &[u8; 32],
+    installed: &Version,
+    target: &str,
+) -> Result<Option<StagedUpdate>, DownloadError> {
+    fetch_with_exclusion(get, trusted_key, installed, target, None)
+}
+
+fn fetch_with_exclusion(
     mut get: impl FnMut(&str) -> Result<Box<dyn Read>, DownloadError>,
     trusted_key: &[u8; 32],
     installed: &Version,
     target: &str,
+    excluded: Option<&Version>,
 ) -> Result<Option<StagedUpdate>, DownloadError> {
     let manifest = bounded(get(&format!("{ROOT}/latest/download/manifest.json"))?, MAX_MANIFEST)?;
     let signature = bounded(get(&format!("{ROOT}/latest/download/manifest.sig"))?, 64)?;
@@ -92,6 +103,9 @@ fn fetch_with(
     let Some(asset) = select(&manifest, &signature, trusted_key, installed, target)? else {
         return Ok(None);
     };
+    if excluded.is_some_and(|version| version == asset.version()) {
+        return Ok(None);
+    }
     // Pin the artifact to the signed version instead of following "latest" again.
     // Filename and version have already been validated by select().
     let url = format!("{ROOT}/download/v{}/{}", asset.version(), asset.filename());
@@ -107,17 +121,29 @@ pub fn download(
     installed: &Version,
     target: &str,
 ) -> Result<Option<StagedUpdate>, DownloadError> {
+    download_excluding(trusted_key, installed, target, None)
+}
+
+/// Download the newest signed asset unless this exact version previously failed
+/// its launch trial. A newer release remains eligible immediately.
+#[cfg(feature = "https")]
+pub fn download_excluding(
+    trusted_key: &[u8; 32],
+    installed: &Version,
+    target: &str,
+    excluded: Option<&Version>,
+) -> Result<Option<StagedUpdate>, DownloadError> {
     use std::time::Duration;
     if option_env!("NATIVE_RELEASE_ROOT").is_none() { return Err(DownloadError::Network); }
     let config = ureq::Agent::config_builder()
         .https_only(true)
         .max_redirects(5)
         .timeout_connect(Some(Duration::from_secs(10)))
-        .timeout_per_read(Some(Duration::from_secs(20)))
+        .timeout_per_call(Some(Duration::from_secs(20)))
         .timeout_global(Some(Duration::from_secs(180)))
         .build();
     let agent: ureq::Agent = config.into();
-    fetch_with(|url| {
+    fetch_with_exclusion(|url| {
         let response = agent.get(url).header("User-Agent", "native-app-updater")
             .header("Accept-Encoding", "identity")
             .call().map_err(|_| DownloadError::Network)?;
@@ -125,18 +151,31 @@ pub fn download(
             return Err(DownloadError::Network);
         }
         Ok(Box::new(response.into_body().into_reader()) as Box<dyn Read>)
-    }, trusted_key, installed, target)
+    }, trusted_key, installed, target, excluded)
 }
 
 /// Check only signed metadata; do not download or execute an artifact.
 #[cfg(feature = "https")]
 pub fn check(trusted_key: &[u8; 32], installed: &Version, target: &str) -> Result<Option<Version>, DownloadError> {
+    Ok(check_asset(trusted_key, installed, target)?.map(|a| a.version().clone()))
+}
+
+/// Production-facing metadata policy: only the exact Native release format.
+#[cfg(feature = "https")]
+pub fn check_product(trusted_key: &[u8; 32], installed: &Version, target: crate::product_layout::Target) -> Result<Option<Version>, DownloadError> {
+    let Some(asset) = check_asset(trusted_key, installed, target.manifest_target())? else { return Ok(None); };
+    target.validate_asset(&asset)?;
+    Ok(Some(asset.version().clone()))
+}
+
+#[cfg(feature = "https")]
+fn check_asset(trusted_key: &[u8; 32], installed: &Version, target: &str) -> Result<Option<VerifiedAsset>, DownloadError> {
     use std::time::Duration;
     if option_env!("NATIVE_RELEASE_ROOT").is_none() { return Err(DownloadError::Network); }
     let config = ureq::Agent::config_builder()
         .https_only(true).max_redirects(5)
         .timeout_connect(Some(Duration::from_secs(10)))
-        .timeout_per_read(Some(Duration::from_secs(20)))
+        .timeout_per_call(Some(Duration::from_secs(20)))
         .timeout_global(Some(Duration::from_secs(60))).build();
     let agent: ureq::Agent = config.into();
     let get = |name: &str, limit| -> Result<Vec<u8>, DownloadError> {
@@ -148,7 +187,7 @@ pub fn check(trusted_key: &[u8; 32], installed: &Version, target: &str) -> Resul
     };
     let manifest = get("manifest.json", MAX_MANIFEST)?;
     let signature: [u8; 64] = get("manifest.sig", 64)?.try_into().map_err(|_| Error::Signature)?;
-    Ok(select(&manifest, &signature, trusted_key, installed, target)?.map(|a| a.version().clone()))
+    Ok(select(&manifest, &signature, trusted_key, installed, target)?)
 }
 
 #[cfg(test)]
@@ -203,6 +242,20 @@ mod tests {
         let (result, urls) = run("0.0.1", b"abc", false);
         assert!(result.unwrap().is_none());
         assert_eq!(urls.len(), 2);
+    }
+
+    #[test]
+    fn previously_failed_release_is_skipped_before_artifact_download() {
+        let (manifest, signature, key) = fixture("0.0.2");
+        let mut requests = 0;
+        let result = fetch_with_exclusion(|_| {
+            requests += 1;
+            let bytes = if requests == 1 { manifest.clone() } else { signature.clone() };
+            Ok(Box::new(Cursor::new(bytes)) as Box<dyn Read>)
+        }, &key, &Version::parse("0.0.1").unwrap(), TARGET,
+            Some(&Version::parse("0.0.2").unwrap()));
+        assert!(result.unwrap().is_none());
+        assert_eq!(requests, 2);
     }
 
     #[test]

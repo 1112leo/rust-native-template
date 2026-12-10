@@ -1,6 +1,6 @@
 //! Versioned update preparation and recovery journal, not an OS installer.
 //! Only use a trusted, user-private local directory. No payload is executed.
-//! The future launcher must verify signed release metadata and OS code signing.
+//! The installer authenticates the signed manifest and applies the build's trust policy.
 use crate::{download::{DownloadError, StagedUpdate}, Error, VerifiedAsset, MAX_ARTIFACT};
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -185,6 +185,22 @@ impl UpdateStore {
     pub fn status(&self) -> Result<Status, TransactionError> {
         let s = self.read_state()?;
         Ok(Status { active: stable_version(&s.active)?, pending: s.pending.as_ref().map(Slot::version).transpose()? })
+    }
+
+    /// A newer, locally installed resident may have replaced the recorded one.
+    /// Never adopt a version while the transaction still needs recovery.
+    #[cfg(all(any(windows, target_os = "macos"), feature = "https"))]
+    pub(crate) fn adopt_running_version(&self, installed: &Version) -> Result<(), TransactionError> {
+        let mut state = self.read_state()?;
+        if !self.resident || state.pending.is_some() { return Err(TransactionError::InvalidState); }
+        let active = stable_version(&state.active)?;
+        if installed < &active { return Err(TransactionError::WrongVersion); }
+        if installed > &active {
+            state.active = installed.to_string();
+            state.active_slot = None;
+            self.write_state(&state)?;
+        }
+        Ok(())
     }
 
     /// Copy verified bytes to an immutable-by-policy version/hash slot, then
