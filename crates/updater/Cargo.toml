@@ -6,3 +6,7 @@ edition.workspace = true
 [dependencies]
 native-app-update = { path = "../update", features = ["https"] }
 semver = "1"
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+native-app-lifecycle = { path = "../lifecycle" }
+tempfile = "3"
