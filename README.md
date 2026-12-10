@@ -8,6 +8,7 @@ Reusable foreground Rust desktop foundation extracted from the final v1.4.1 desk
 - desktop: Win32/AppKit, native foreground window, manual update button and active-job-only polling.
 - update: signed manifest, bounded download, portable EXE / macOS .app replacement, rollback, recovery, exact readiness and parent handshake; offline release signer.
 - updater: one-shot update worker. Windows embeds it in the desktop EXE; macOS packages it beside the main binary.
+- packaging: Windows portable EXE, macOS ARM64 ZIP and optional drag-to-Applications DMG generated from the same signed app. ZIP remains the signed updater asset.
 
 No tray, autostart, background daemon, product-specific engine, public release destination, private signing material or automatic GitHub Actions workflow. Normal window close terminates the application and cancels uncommitted work. A verified update handoff is the only deliberate process continuation after close.
 
