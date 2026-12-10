@@ -7,6 +7,13 @@ rust-version.workspace = true
 [dependencies]
 native-app-core = { path = "../core" }
 native-app-lifecycle = { path = "../lifecycle" }
+tempfile = "3"
+
+[target.'cfg(windows)'.dependencies]
+native-app-updater = { path = "../updater" }
 
 [build-dependencies]
 cc = "1"
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3.0.12"
