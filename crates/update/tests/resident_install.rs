@@ -29,6 +29,23 @@ fn candidate(bytes: &[u8], version: &Version) -> StagedUpdate {
 fn test_policy(_: &Path) -> io::Result<()> { Ok(()) } // fixture only
 
 #[test]
+fn publisher_rejection_never_replaces_installed_file() {
+    let root = tempfile::tempdir().unwrap();
+    let bytes = fixture(root.path());
+    let baseline = Version::new(0,0,1);
+    let app = root.path().join(RESIDENT_APP);
+    fs::write(&app,b"old").unwrap();
+    let store = UpdateStore::open_resident(root.path(),&baseline).unwrap();
+    let result = install_stopped_resident(&store,&mut candidate(&bytes,&Version::new(0,0,2)),
+        |_| Err(io::Error::other("rejected fixture publisher")));
+    assert!(matches!(result,Err(InstallError::PlatformRejected)));
+    assert_eq!(fs::read(app).unwrap(),b"old");
+    assert_eq!(store.status().unwrap().active,baseline);
+    assert!(store.status().unwrap().pending.is_none());
+    assert!(!root.path().join(RESIDENT_BACKUP).exists());
+}
+
+#[test]
 fn successful_restart_commits_and_failed_restart_restores() {
     let root = tempfile::tempdir().unwrap();
     let bytes = fixture(root.path());
