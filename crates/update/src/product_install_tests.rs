@@ -263,7 +263,7 @@ fn run_product_update(
     version: &str,
     reject_ready: bool,
     expected_skip: Option<&str>,
-) -> Result<Option<Version>, InstallError> {
+) -> Result<InstallOutcome, InstallError> {
     let staged = fixture.stage_candidate(version, reject_ready);
     let mut staged = Some(staged);
     let mut observed_skip = None;
@@ -317,7 +317,7 @@ fn production_product_path_replaces_then_rolls_back_failed_readiness_offline() {
 
     assert_eq!(
         run_product_update(&fixture, GOOD, false, None).unwrap(),
-        Some(Version::parse(GOOD).unwrap()),
+        InstallOutcome::Installed(Version::parse(GOOD).unwrap()),
     );
     let store = trusted_update_store(
         &fixture.user_data,
@@ -442,7 +442,9 @@ fn recovery_rejects_changed_backup_restores_checkpoint_and_keeps_committed_candi
     assert_eq!(fixture.installed_digest(), fixture.original);
     assert_eq!(store.status().unwrap().active, baseline);
     assert_eq!(store.status().unwrap().pending, None);
-    assert_eq!(failed_version(&store), Some(trial));
+    // A recovered interrupted replacement has no known failure cause, so it
+    // must remain eligible for a later update attempt.
+    assert_eq!(failed_version(&store), None);
     assert!(!backup.exists());
 
     // A crash after journal commit leaves a stale old backup. Recovery must
@@ -491,4 +493,21 @@ fn recovery_rejects_changed_backup_restores_checkpoint_and_keeps_committed_candi
     drop(store);
     drop(next_directory);
     drop(candidate_directory);
+}
+
+#[test]
+fn only_deterministic_candidate_failures_exclude_a_version() {
+    assert!(should_exclude_failed_version(&InstallError::Archive));
+    assert!(should_exclude_failed_version(&InstallError::Trial));
+    assert!(should_exclude_failed_version(&InstallError::Restart));
+
+    for error in [
+        InstallError::Storage,
+        InstallError::TrialTransient,
+        InstallError::RestartTransient,
+        InstallError::Parent,
+        InstallError::Recovery,
+    ] {
+        assert!(!should_exclude_failed_version(&error));
+    }
 }

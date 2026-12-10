@@ -340,9 +340,10 @@ pub fn install_from_parent(
     staged: &mut StagedUpdate,
     parent: crate::parent_ipc::ParentExit,
     output: impl io::Write,
+    acknowledgement: impl io::Read + Send + 'static,
     verify_platform: impl Fn(&Path) -> io::Result<()>,
 ) -> Result<HandoffOutcome, HandoffError> {
-    install_exclusive_resident(store, staged, || parent.request(output), verify_platform)
+    install_exclusive_resident(store, staged, || parent.request(output, acknowledgement), verify_platform)
 }
 
 /// Explicit debug-only IPC smoke test; no download, replacement, or signing
@@ -354,7 +355,7 @@ pub fn probe_parent_handoff(parent: crate::parent_ipc::ParentExit, version: &Ver
         .ok_or_else(|| io::Error::new(io::ErrorKind::WouldBlock, "handoff already active"))?;
     let app = std::env::current_exe()?.with_file_name(RESIDENT_APP);
     regular(&app).map_err(|_| io::Error::other("missing developer resident"))?;
-    parent.request(io::stdout().lock())?;
+    parent.request(io::stdout().lock(), io::stdin())?;
     if !gate.stopped()? { return Err(io::Error::other("resident still owns lock")); }
     resident_restart::launch(&app, version).map_err(|e| io::Error::other(format!("restart failed: {e:?}")))
 }

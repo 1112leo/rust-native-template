@@ -3,6 +3,29 @@
 use std::{io, time::Duration};
 
 const EXIT_LIMIT: Duration = Duration::from_secs(20);
+const ACK_LIMIT: Duration = Duration::from_secs(10);
+const CONTINUE: &[u8] = b"NATIVE CONTINUE 1\n";
+
+fn await_acknowledgement(mut input: impl io::Read + Send + 'static, limit: Duration) -> io::Result<()> {
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    // The one-shot installer exits on timeout, closing the inherited pipe.
+    // A stalled foreground app cannot hold the recovery gate indefinitely.
+    std::thread::Builder::new().name("native-app-handoff-ack".into()).spawn(move || {
+        let mut line = [0u8; CONTINUE.len()];
+        let result = input.read_exact(&mut line).and_then(|()| {
+            if line != CONTINUE {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid update acknowledgement"));
+            }
+            Ok(())
+        });
+        let _ = send.send(result);
+    })?;
+    receive.recv_timeout(limit).map_err(|error| match error {
+        std::sync::mpsc::RecvTimeoutError::Timeout =>
+            io::Error::new(io::ErrorKind::TimedOut, "resident acknowledgement timeout"),
+        std::sync::mpsc::RecvTimeoutError::Disconnected => io::Error::other("acknowledgement reader stopped"),
+    })?
+}
 
 #[cfg(windows)]
 mod platform {
@@ -109,9 +132,12 @@ impl ParentExit {
     }
 
     /// Only call while holding the exclusive startup gate, after verification.
-    /// A broken pipe or exit timeout aborts installation rather than force-kill.
-    pub fn request(self, output: impl io::Write) -> io::Result<()> {
+    /// The parent must acknowledge before it exits. A broken pipe, invalid
+    /// acknowledgement, or exit timeout aborts installation rather than
+    /// allowing a close/cancel race to strand a worker.
+    pub fn request(self, output: impl io::Write, acknowledgement: impl io::Read + Send + 'static) -> io::Result<()> {
         native_app_lifecycle::stop_ipc::write_stop(output)?;
+        await_acknowledgement(acknowledgement, ACK_LIMIT)?;
         self.0.wait(EXIT_LIMIT)
     }
 }
@@ -120,6 +146,23 @@ impl ParentExit {
 mod tests {
     use super::*;
     use std::process::{Command, Stdio};
+
+    #[test]
+    fn stalls_time_out_and_wrong_acknowledgements_fail_closed() {
+        struct Blocked(std::sync::mpsc::Receiver<()>);
+        impl io::Read for Blocked {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                let _ = self.0.recv();
+                Ok(0)
+            }
+        }
+        let (release, receiver) = std::sync::mpsc::channel();
+        let error = await_acknowledgement(Blocked(receiver), Duration::from_millis(20)).unwrap_err();
+        drop(release);
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        let error = await_acknowledgement(&b"NATIVE DECLINED 1\n"[..], ACK_LIMIT).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
 
     #[test]
     #[ignore = "subprocess fixture"]
@@ -134,7 +177,7 @@ mod tests {
             .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
         let watch = platform::Watch::open(child.id()).unwrap();
         assert_eq!(watch.wait(Duration::from_millis(20)).unwrap_err().kind(), io::ErrorKind::TimedOut);
-        let result = ParentExit(watch).request(child.stdin.take().unwrap());
+        let result = ParentExit(watch).request(child.stdin.take().unwrap(), &b"NATIVE CONTINUE 1\n"[..]);
         if result.is_err() { let _ = child.kill(); }
         let status = child.wait().unwrap();
         result.unwrap();

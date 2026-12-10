@@ -11,14 +11,18 @@ use semver::Version;
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Read, Seek, Write},
+    io::{self, Read, Write},
     path::{Component, Path, PathBuf},
     process::{Child, Command, Stdio},
     time::Duration,
 };
+#[cfg(any(test, not(windows)))]
+use std::io::Seek;
 
 const SELF_TEST_LIMIT: Duration = Duration::from_secs(10);
+#[cfg(any(test, not(windows)))]
 const MAX_UNPACKED: u64 = 512 * 1024 * 1024;
+#[cfg(any(test, not(windows)))]
 const MAX_FILES: usize = 4096;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -32,10 +36,26 @@ pub enum InstallError {
     Archive,
     Publisher,
     Trial,
+    TrialTransient,
     AmbiguousProcess,
     Parent,
     Recovery,
     Restart,
+    RestartTransient,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum InstallOutcome {
+    Current,
+    CurrentWithCleanupWarning,
+    Installed(Version),
+    InstalledWithCleanupWarning(Version),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum PreflightState {
+    Ready { cleanup_warning: bool },
+    RecoveryRequired,
 }
 
 impl From<DownloadError> for InstallError {
@@ -81,7 +101,8 @@ impl Checkpoint {
     fn path(store: &UpdateStore) -> PathBuf { store.root().join("install-fingerprints-v1") }
 
     fn write(&self, store: &UpdateStore) -> Result<(), InstallError> {
-        let mut file = tempfile::NamedTempFile::new_in(store.root()).map_err(|_| InstallError::Storage)?;
+        let mut file = tempfile::Builder::new().prefix(".native-app-checkpoint-").suffix(".tmp")
+            .tempfile_in(store.root()).map_err(|_| InstallError::Storage)?;
         fn write_entry(mut out: impl Write, version: &Version, digest: &Fingerprint) -> io::Result<()> {
             write!(out, "{version} ")?;
             for byte in digest { write!(out, "{byte:02x}")?; }
@@ -155,6 +176,31 @@ fn trusted_update_store(data: &Path, installed: &Path, baseline: &Version) -> Re
     UpdateStore::open_resident(&directory, baseline).map_err(InstallError::Transaction)
 }
 
+/// Inspect local recovery state before a metadata-only check. A pending
+/// transaction or backup must run through the full installer recovery path.
+pub fn preflight_state(
+    installed_executable: &Path,
+    installed: &Version,
+    target: Target,
+) -> Result<PreflightState, InstallError> {
+    if Target::host() != Some(target) { return Err(InstallError::Unsupported); }
+    let current = installed_layout(target, installed_executable)?;
+    let user_data = native_app_lifecycle::user_data_dir().map_err(|_| InstallError::Storage)?;
+    let store = trusted_update_store(&user_data, &current.installed, installed)?;
+    let status = store.status().map_err(InstallError::Transaction)?;
+    let backup = backup_path(&current.installed, target)?;
+    let backup_exists = match fs::symlink_metadata(&backup) {
+        Ok(_) => true,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(_) => return Err(InstallError::Storage),
+    };
+    if status.pending.is_some() || backup_exists {
+        return Ok(PreflightState::RecoveryRequired);
+    }
+    let _ = store.cleanup_orphaned_payloads();
+    Ok(PreflightState::Ready { cleanup_warning: store.cleanup_warning() })
+}
+
 fn staged_file(staged: &mut StagedUpdate, directory: &Path, name: &str) -> Result<PathBuf, InstallError> {
     let path = directory.join(name);
     let mut options = OpenOptions::new();
@@ -169,23 +215,37 @@ fn staged_file(staged: &mut StagedUpdate, directory: &Path, name: &str) -> Resul
     Ok(path)
 }
 
+#[cfg(any(test, not(windows)))]
 fn safe_relative(path: &Path) -> bool {
     path.components().all(|component| matches!(component, Component::Normal(_)))
 }
 
+#[cfg(any(test, not(windows)))]
+fn archive_error(error: zip::result::ZipError) -> InstallError {
+    match error {
+        zip::result::ZipError::Io(error)
+            if !matches!(error.kind(), io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof) =>
+        {
+            InstallError::Storage
+        }
+        _ => InstallError::Archive,
+    }
+}
+
+#[cfg(any(test, not(windows)))]
 fn extract_macos_bundle(staged: &mut StagedUpdate, directory: &Path) -> Result<PathBuf, InstallError> {
     let archive_path = staged_file(staged, directory, "candidate.zip")?;
     let mut archive_file = File::open(&archive_path).map_err(|_| InstallError::Storage)?;
     staged.asset().verify(&mut archive_file).map_err(DownloadError::Invalid)?;
     archive_file.rewind().map_err(|_| InstallError::Storage)?;
-    let mut archive = zip::ZipArchive::new(archive_file).map_err(|_| InstallError::Archive)?;
+    let mut archive = zip::ZipArchive::new(archive_file).map_err(archive_error)?;
     if archive.is_empty() || archive.len() > MAX_FILES { return Err(InstallError::Archive); }
 
     let mut root_name: Option<String> = None;
     let mut seen = std::collections::HashSet::new();
     let mut total = 0u64;
     for index in 0..archive.len() {
-        let mut entry = archive.by_index(index).map_err(|_| InstallError::Archive)?;
+        let mut entry = archive.by_index(index).map_err(archive_error)?;
         if entry.encrypted() { return Err(InstallError::Archive); }
         let relative = entry.enclosed_name().ok_or(InstallError::Archive)?.to_path_buf();
         if !safe_relative(&relative) { return Err(InstallError::Archive); }
@@ -222,7 +282,10 @@ fn extract_macos_bundle(staged: &mut StagedUpdate, directory: &Path) -> Result<P
                 file_options.mode(0o600);
             }
             let mut output_file = file_options.open(&output).map_err(|_| InstallError::Storage)?;
-            io::copy(&mut entry, &mut output_file).map_err(|_| InstallError::Archive)?;
+            io::copy(&mut entry, &mut output_file).map_err(|error| match error.kind() {
+                io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => InstallError::Archive,
+                _ => InstallError::Storage,
+            })?;
             output_file.sync_all().map_err(|_| InstallError::Storage)?;
         }
     }
@@ -434,7 +497,9 @@ fn atomic_replace(source: &Path, destination: &Path) -> io::Result<()> {
 fn wait_for_success(child: &mut Child) -> Result<(), InstallError> {
     crate::trial::wait(child, SELF_TEST_LIMIT).map_err(|error| match error {
         crate::trial::TrialError::Process => InstallError::AmbiguousProcess,
-        _ => InstallError::Trial,
+        crate::trial::TrialError::Timeout => InstallError::TrialTransient,
+        crate::trial::TrialError::Failed => InstallError::Trial,
+        _ => InstallError::TrialTransient,
     })
 }
 
@@ -447,15 +512,20 @@ fn probe(executable: &Path, version: &Version) -> Result<(), InstallError> {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000);
     }
-    let mut child = command.spawn().map_err(|_| InstallError::Trial)?;
+    let mut child = command.spawn().map_err(|_| InstallError::TrialTransient)?;
     wait_for_success(&mut child)
 }
 
 fn launch_resident(executable: &Path, version: &Version) -> Result<Child, InstallError> {
     crate::resident_restart::launch(executable, version).map_err(|error| match error {
         crate::resident_restart::RestartError::Process => InstallError::AmbiguousProcess,
-        _ => InstallError::Restart,
+        crate::resident_restart::RestartError::Spawn | crate::resident_restart::RestartError::Timeout => InstallError::RestartTransient,
+        crate::resident_restart::RestartError::Protocol | crate::resident_restart::RestartError::Exited => InstallError::Restart,
     })
+}
+
+fn should_exclude_failed_version(error: &InstallError) -> bool {
+    matches!(error, InstallError::Archive | InstallError::Trial | InstallError::Restart)
 }
 
 fn restore_backup(installed: &Path, backup: &Path, target: Target,
@@ -503,19 +573,16 @@ fn recover(store: &UpdateStore, layout: &Layout, target: Target, backup: &Path,
     verify_platform: &impl Fn(&Path) -> io::Result<()>) -> Result<(), InstallError> {
     let state = store.status().map_err(InstallError::Transaction)?;
     let backup_exists = fs::symlink_metadata(backup).is_ok();
-    if let Some(version) = state.pending {
+    if state.pending.is_some() {
         if backup_exists {
             restore_backup(&layout.installed, backup, target, verify_platform)?;
         }
         verify_platform(&layout.installed).map_err(|_| InstallError::Publisher)?;
-        if backup_exists {
-            record_failed_version(store, &version)?;
-        }
         store.recover().map_err(InstallError::Transaction)?;
-        if backup_exists { remove_path(backup).map_err(|_| InstallError::Storage)?; }
+        if backup_exists && remove_path(backup).is_err() { store.record_cleanup_warning(); }
     } else if backup_exists {
         verify_platform(&layout.installed).map_err(|_| InstallError::Publisher)?;
-        remove_path(backup).map_err(|_| InstallError::Storage)?;
+        if remove_path(backup).is_err() { store.record_cleanup_warning(); }
     }
     Ok(())
 }
@@ -570,10 +637,18 @@ fn make_candidate(staged: &mut StagedUpdate, target: Target, install_parent: &Pa
             Ok((directory, executable.clone(), executable, layout))
         }
         Target::MacArm64 => {
+            #[cfg(any(test, not(windows)))]
+            {
             let bundle = extract_macos_bundle(staged, directory.path())?;
             let executable = bundle.join("Contents/MacOS/native-app-desktop");
             let layout = installed_layout(Target::MacArm64, &executable)?;
             Ok((directory, bundle, executable, layout))
+            }
+            #[cfg(all(windows, not(test)))]
+            {
+                let _ = (staged, directory);
+                Err(InstallError::InvalidLayout)
+            }
         }
     }
 }
@@ -595,7 +670,8 @@ fn record_failed_version(store: &UpdateStore, version: &Version) -> Result<(), I
     if let Ok(metadata) = fs::symlink_metadata(&path) {
         if !metadata.file_type().is_file() { return Err(InstallError::Storage); }
     }
-    let mut file = tempfile::NamedTempFile::new_in(store.root()).map_err(|_| InstallError::Storage)?;
+    let mut file = tempfile::Builder::new().prefix(".native-app-failed-").suffix(".tmp")
+        .tempfile_in(store.root()).map_err(|_| InstallError::Storage)?;
     writeln!(file, "{version}").map_err(|_| InstallError::Storage)?;
     file.as_file().sync_all().map_err(|_| InstallError::Storage)?;
     file.persist(path).map_err(|_| InstallError::Storage)?;
@@ -628,10 +704,11 @@ pub fn install_latest(
     installed: &Version,
     parent: crate::parent_ipc::ParentExit,
     output: impl io::Write,
+    acknowledgement: impl io::Read + Send + 'static,
     trusted_key: &[u8; 32],
     target: Target,
     trust: InstallTrust,
-) -> Result<Option<Version>, InstallError> {
+) -> Result<InstallOutcome, InstallError> {
     if Target::host() != Some(target) { return Err(InstallError::Unsupported); }
     let current = installed_layout(target, installed_executable)?;
     let user_data = native_app_lifecycle::user_data_dir().map_err(|_| InstallError::Storage)?;
@@ -657,7 +734,7 @@ pub fn install_latest(
             }
         }
     }
-    install_product(&current, installed, &user_data, trust, || parent.request(output), |failed| {
+    install_product(&current, installed, &user_data, trust, || parent.request(output, acknowledgement), |failed| {
         download::download_excluding(trusted_key, installed, target.manifest_target(), failed)
     })
 }
@@ -669,7 +746,7 @@ fn install_product(
     trust: InstallTrust,
     request_parent: impl FnOnce() -> io::Result<()>,
     fetch: impl FnOnce(Option<&Version>) -> Result<Option<StagedUpdate>, DownloadError>,
-) -> Result<Option<Version>, InstallError> {
+) -> Result<InstallOutcome, InstallError> {
     let target = current.target;
     let install_parent = current.installed.parent().ok_or(InstallError::InvalidLayout)?;
     let backup = backup_path(&current.installed, target)?;
@@ -677,7 +754,11 @@ fn install_product(
     let state = store.status().map_err(InstallError::Transaction)?;
     if state.pending.is_some() || fs::symlink_metadata(&backup).is_ok() {
         finish_recovery(&store, current, &backup, user_data, request_parent, trust)?;
-        return Ok(None);
+        return Ok(if store.cleanup_warning() {
+            InstallOutcome::CurrentWithCleanupWarning
+        } else {
+            InstallOutcome::Current
+        });
     }
     trust.verify(&current.installed).map_err(|_| InstallError::Publisher)?;
     store.adopt_running_version(installed).map_err(InstallError::Transaction)?;
@@ -693,7 +774,7 @@ fn install_product(
 
     let failed = failed_version(&store);
     let Some(mut staged) = fetch(failed.as_ref())? else {
-        return Ok(None);
+        return Ok(InstallOutcome::Current);
     };
     target.validate_asset(staged.asset()).map_err(|_| InstallError::InvalidLayout)?;
     let version = staged.asset().version().clone();
@@ -701,7 +782,9 @@ fn install_product(
         match make_candidate(&mut staged, target, install_parent) {
             Ok(candidate) => candidate,
             Err(error) => {
-                record_failed_version(&store, &version)?;
+                if should_exclude_failed_version(&error) {
+                    record_failed_version(&store, &version)?;
+                }
                 return Err(error);
             }
         };
@@ -735,7 +818,9 @@ fn install_product(
             return Err(error);
         }
         store.recover().map_err(InstallError::Transaction)?;
-        record_failed_version(&store, &version)?;
+        if should_exclude_failed_version(&error) {
+            record_failed_version(&store, &version)?;
+        }
         return Err(error);
     }
 
@@ -759,6 +844,7 @@ fn install_product(
         probe(&new_executable, &version)?;
         verify_candidate(&current.installed, staged.asset())?;
         let child = launch_resident(&new_executable, &version)?;
+        let mut cleanup_warning = false;
         if store.confirm(&version).is_err() {
             let status = store.status().map_err(InstallError::Transaction)?;
             if status.active != version || status.pending.is_some() {
@@ -766,15 +852,20 @@ fn install_product(
                 crate::resident_restart::stop(&mut child).map_err(|_| InstallError::AmbiguousProcess)?;
                 return Err(InstallError::Recovery);
             }
+            cleanup_warning = store.cleanup_orphaned_payloads().is_err();
         }
-        let _ = remove_path(&backup);
-        Ok(child)
+        cleanup_warning |= remove_path(&backup).is_err();
+        Ok((child, cleanup_warning))
     })();
 
     match install_result {
-        Ok(child) => {
+        Ok((child, cleanup_warning)) => {
             drop(child); // the restarted app remains the resident
-            Ok(Some(version))
+            if cleanup_warning {
+                Ok(InstallOutcome::InstalledWithCleanupWarning(version))
+            } else {
+                Ok(InstallOutcome::Installed(version))
+            }
         }
         Err(error) => {
             if error == InstallError::AmbiguousProcess { return Err(error); }
@@ -782,7 +873,7 @@ fn install_product(
             if state.pending.is_some() && fs::symlink_metadata(&backup).is_ok() {
                 restore_backup(&current.installed, &backup, target, &verify_previous)?;
                 store.recover().map_err(InstallError::Transaction)?;
-                let _ = remove_path(&backup);
+                if remove_path(&backup).is_err() { store.record_cleanup_warning(); }
             } else if state.pending.is_some() {
                 store.recover().map_err(InstallError::Transaction)?;
             }
@@ -792,7 +883,9 @@ fn install_product(
             };
             verify_previous(&current.installed).map_err(|_| InstallError::Recovery)?;
             drop(launch_resident(&previous, &old_version)?);
-            record_failed_version(&store, &version)?;
+            if should_exclude_failed_version(&error) {
+                record_failed_version(&store, &version)?;
+            }
             Err(error)
         }
     }
@@ -894,7 +987,8 @@ mod tests {
         };
         recover(&store, &layout, Target::WindowsX64, &backup, &trusted_fixture).unwrap();
         assert_eq!(fs::read(&installed).unwrap(), b"old signed fixture");
-        assert_eq!(failed_version(&store), Some(pending));
+        // Recovery alone does not prove the candidate was defective.
+        assert_eq!(failed_version(&store), None);
         assert!(store.status().unwrap().pending.is_none());
         assert!(!backup.exists());
     }

@@ -4,7 +4,7 @@
 use crate::{download::{DownloadError, StagedUpdate}, Error, VerifiedAsset, MAX_ARTIFACT};
 use semver::Version;
 use serde::{Deserialize, Serialize};
-use std::{fs::{self, File, OpenOptions, TryLockError}, io::{Read, Write}, path::{Path, PathBuf}};
+use std::{cell::Cell, ffi::OsStr, fs::{self, File, OpenOptions, TryLockError}, io::{Read, Write}, path::{Path, PathBuf}};
 
 const STATE: &str = "state.json";
 const RESIDENT_STATE: &str = "resident-state.json";
@@ -12,7 +12,7 @@ const MAX_STATE: u64 = 16 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum TransactionError {
-    Busy, Storage, InvalidState, AlreadyPending, NoPending, WrongVersion,
+    Busy, Storage, Cleanup, InvalidState, AlreadyPending, NoPending, WrongVersion,
     Integrity(Error), Download(DownloadError),
 }
 
@@ -86,6 +86,24 @@ fn stable_version(s: &str) -> Result<Version, TransactionError> {
     Ok(v)
 }
 
+fn is_managed_file(name: &OsStr) -> bool {
+    let Some(name) = name.to_str() else { return false; };
+    if [".native-app-state-", ".native-app-payload-", ".native-app-checkpoint-", ".native-app-failed-"]
+        .iter().any(|prefix| name.starts_with(prefix) && name.ends_with(".tmp"))
+    {
+        return true;
+    }
+    let Some(rest) = name.strip_prefix("payload-v") else { return false; };
+    let Some((version, digest)) = rest.split_once('-') else { return false; };
+    let Some(digest) = digest.strip_suffix(".bin") else { return false; };
+    if stable_version(version).is_err() || digest.len() != 64
+        || !digest.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    {
+        return false;
+    }
+    name == format!("payload-v{version}-{digest}.bin")
+}
+
 fn regular_file(path: &Path) -> Result<File, TransactionError> {
     let metadata = fs::symlink_metadata(path).map_err(|_| TransactionError::Storage)?;
     if !metadata.file_type().is_file() { return Err(TransactionError::InvalidState); }
@@ -98,7 +116,16 @@ fn regular_file(path: &Path) -> Result<File, TransactionError> {
 pub struct UpdateStore {
     root: PathBuf,
     resident: bool,
-    _lock: File,
+    cleanup_warning: Cell<bool>,
+    lock: File,
+}
+
+impl Drop for UpdateStore {
+    fn drop(&mut self) {
+        // Release at the end of this transaction even if a concurrent process
+        // launch briefly inherited a duplicate before closing its descriptors.
+        let _ = self.lock.unlock();
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -139,7 +166,7 @@ impl UpdateStore {
             Err(TryLockError::WouldBlock) => return Err(TransactionError::Busy),
             Err(_) => return Err(TransactionError::Storage),
         }
-        let store = Self { root, resident, _lock: lock };
+        let store = Self { root, resident, cleanup_warning: Cell::new(false), lock };
         match fs::symlink_metadata(store.state_path()) {
             Ok(_) => { store.read_state()?; }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -164,7 +191,8 @@ impl UpdateStore {
         state.validate()?;
         let raw = serde_json::to_vec(state).map_err(|_| TransactionError::InvalidState)?;
         if raw.len() as u64 > MAX_STATE { return Err(TransactionError::InvalidState); }
-        let mut tmp = tempfile::NamedTempFile::new_in(&self.root).map_err(|_| TransactionError::Storage)?;
+        let mut tmp = tempfile::Builder::new().prefix(".native-app-state-").suffix(".tmp")
+            .tempfile_in(&self.root).map_err(|_| TransactionError::Storage)?;
         tmp.write_all(&raw).map_err(|_| TransactionError::Storage)?;
         tmp.as_file().sync_all().map_err(|_| TransactionError::Storage)?;
         // Same-directory replacement; readers see the old or new complete journal.
@@ -181,6 +209,36 @@ impl UpdateStore {
 
     pub(crate) fn is_resident(&self) -> bool { self.resident }
     pub(crate) fn root(&self) -> &Path { &self.root }
+    pub(crate) fn cleanup_warning(&self) -> bool { self.cleanup_warning.get() }
+    pub(crate) fn record_cleanup_warning(&self) { self.cleanup_warning.set(true); }
+
+    /// Remove stale private staging files and payloads unreachable from the
+    /// current journal. The store lock must remain held for this whole scan.
+    pub(crate) fn cleanup_orphaned_payloads(&self) -> Result<(), TransactionError> {
+        let state = self.read_state()?;
+        let mut retained = Vec::with_capacity(2);
+        if let Some(slot) = &state.active_slot { retained.push(slot.filename()); }
+        if let Some(slot) = &state.pending { retained.push(slot.filename()); }
+
+        let result = (|| {
+            let entries = fs::read_dir(&self.root).map_err(|_| TransactionError::Cleanup)?;
+            for entry in entries {
+                let entry = entry.map_err(|_| TransactionError::Cleanup)?;
+                let name = entry.file_name();
+                if !is_managed_file(&name) { continue; }
+                if name.to_str().is_some_and(|name| retained.iter().any(|keep| keep == name)) {
+                    continue;
+                }
+                let path = entry.path();
+                let metadata = fs::symlink_metadata(&path).map_err(|_| TransactionError::Cleanup)?;
+                if !metadata.file_type().is_file() { return Err(TransactionError::Cleanup); }
+                fs::remove_file(path).map_err(|_| TransactionError::Cleanup)?;
+            }
+            Ok(())
+        })();
+        if result.is_err() { self.record_cleanup_warning(); }
+        result
+    }
 
     pub fn status(&self) -> Result<Status, TransactionError> {
         let s = self.read_state()?;
@@ -218,7 +276,8 @@ impl UpdateStore {
         match fs::symlink_metadata(&path) {
             Ok(_) => slot.verify(regular_file(&path)?)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let mut tmp = tempfile::NamedTempFile::new_in(&self.root).map_err(|_| TransactionError::Storage)?;
+                let mut tmp = tempfile::Builder::new().prefix(".native-app-payload-").suffix(".tmp")
+                    .tempfile_in(&self.root).map_err(|_| TransactionError::Storage)?;
                 staged.copy_verified_to(tmp.as_file_mut()).map_err(TransactionError::Download)?;
                 tmp.as_file().sync_all().map_err(|_| TransactionError::Storage)?;
                 tmp.persist_noclobber(&path).map_err(|_| TransactionError::Storage)?;
@@ -242,8 +301,11 @@ impl UpdateStore {
         if slot.version()? != *expected { return Err(TransactionError::WrongVersion); }
         slot.verify(regular_file(&self.root.join(slot.filename()))?)?;
         s.active = slot.version.clone();
-        s.active_slot = Some(slot);
+        // The installed executable has been verified by the caller. Keeping
+        // another copy of the completed package only duplicates large bytes.
+        s.active_slot = None;
         self.write_state(&s)
+            .and_then(|()| self.cleanup_orphaned_payloads())
     }
 
     /// On an abandoned trial, preserve active and discard the pending marker.
@@ -253,6 +315,7 @@ impl UpdateStore {
         let mut s = self.read_state()?;
         if s.pending.take().is_none() { return Ok(false); }
         self.write_state(&s)?;
+        let _ = self.cleanup_orphaned_payloads();
         Ok(true)
     }
 }
@@ -289,6 +352,18 @@ mod tests {
     }
 
     #[test]
+    fn dropping_the_store_releases_a_lock_with_a_duplicated_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = UpdateStore::open(dir.path(), &version(1)).unwrap();
+        let duplicate = store.lock.try_clone().unwrap();
+        assert!(matches!(UpdateStore::open(dir.path(), &version(1)), Err(TransactionError::Busy)));
+        drop(store);
+        let reopened = UpdateStore::open(dir.path(), &version(1)).unwrap();
+        assert_eq!(reopened.status().unwrap().active, version(1));
+        drop(duplicate);
+    }
+
+    #[test]
     fn abandoned_trial_recovers_old_version_and_can_retry() {
         let dir = tempfile::tempdir().unwrap();
         let store = UpdateStore::open(dir.path(), &version(1)).unwrap();
@@ -298,7 +373,11 @@ mod tests {
         assert!(store.recover().unwrap());
         assert!(!store.recover().unwrap());
         assert_eq!(store.status().unwrap().active, version(1));
-        store.prepare(&mut candidate(2)).unwrap(); // existing slot reverified
+        assert!(fs::read_dir(dir.path()).unwrap().all(|entry| {
+            let name = entry.unwrap().file_name();
+            !name.to_string_lossy().starts_with("payload-v")
+        }));
+        store.prepare(&mut candidate(2)).unwrap();
         store.confirm(&version(2)).unwrap();
     }
 
@@ -312,7 +391,51 @@ mod tests {
         assert_eq!(store.confirm(&version(2)), Err(TransactionError::Integrity(Error::Size)));
         assert_eq!(store.status().unwrap().active, version(1));
         store.recover().unwrap();
-        assert!(matches!(store.prepare(&mut candidate(2)), Err(TransactionError::Integrity(_))));
+        assert!(matches!(store.prepare(&mut candidate(2)), Ok(_)));
+    }
+
+    #[test]
+    fn cleanup_keeps_active_and_pending_payloads_and_only_removes_managed_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = UpdateStore::open(dir.path(), &version(1)).unwrap();
+        store.prepare(&mut candidate(2)).unwrap();
+        let pending = store.read_state().unwrap().pending.unwrap().filename();
+        let digest = Sha256::digest(b"stale").iter()
+            .map(|byte| format!("{byte:02x}")).collect::<String>();
+        let stale = dir.path().join(format!(
+            "payload-v0.0.9-{digest}.bin"
+        ));
+        let stale_temp = dir.path().join(".native-app-state-crashed.tmp");
+        let unrelated = dir.path().join("user-notes.txt");
+        fs::write(&stale, b"old package").unwrap();
+        fs::write(&stale_temp, b"unfinished journal").unwrap();
+        fs::write(&unrelated, b"keep").unwrap();
+
+        assert!(matches!(
+            UpdateStore::open(dir.path(), &version(1)),
+            Err(TransactionError::Busy)
+        ));
+        store.cleanup_orphaned_payloads().unwrap();
+
+        assert!(dir.path().join(pending).exists());
+        assert!(!stale.exists());
+        assert!(!stale_temp.exists());
+        assert!(unrelated.exists());
+    }
+
+    #[test]
+    fn confirmation_removes_the_completed_package_after_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = UpdateStore::open(dir.path(), &version(1)).unwrap();
+        store.prepare(&mut candidate(2)).unwrap();
+        let pending = store.read_state().unwrap().pending.unwrap().filename();
+
+        store.confirm(&version(2)).unwrap();
+
+        assert!(!dir.path().join(pending).exists());
+        let state = store.read_state().unwrap();
+        assert!(state.active_slot.is_none());
+        assert_eq!(state.active, version(2).to_string());
     }
 
     #[test]
