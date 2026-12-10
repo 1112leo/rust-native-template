@@ -1,2 +1,7 @@
 /target/
+/dist/
 .DS_Store
+*.pfx
+*.p12
+*.pem
+*.key

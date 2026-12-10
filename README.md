@@ -1,17 +1,19 @@
 # Rust Native Template
 
-Initial extraction of reusable desktop infrastructure, not a completed application or a published release.
+Reusable foreground Rust desktop foundation extracted from the final v1.4.1 desktop implementation and the earlier common lifecycle engine.
 
-- core: pure job lifecycle, diagnostic state, bounded JSON settings with atomic file replacement.
-- lifecycle: cooperative single-instance and update handoff locks.
-- desktop: native Win32 and AppKit foreground window, no background service or tray.
-- update: signed manifest verification, bounded staging, transaction journal, rollback, standalone process probes and handoff.
-- updater: explicit one-shot metadata checker.
+## Modules
+- core: bounded JSON settings, job lifecycle and diagnostic state.
+- lifecycle: cooperative single-instance locking and exclusive update handoff.
+- desktop: Win32/AppKit, native foreground window, manual update button and active-job-only polling.
+- update: signed manifest, bounded download, portable EXE / macOS .app replacement, rollback, recovery, exact readiness and parent handshake; offline release signer.
+- updater: one-shot update worker. Windows embeds it in the desktop EXE; macOS packages it beside the main binary.
 
-No project-specific engine, production release endpoint, credentials, signing key, update installation automation, or release workflow is included.
+No tray, autostart, background daemon, product-specific engine, public release destination, private signing material or automatic GitHub Actions workflow. Normal window close terminates the application and cancels uncommitted work. A verified update handoff is the only deliberate process continuation after close.
 
-Build with Rust 1.89 or newer. Run `cargo test --workspace --all-features` and `cargo build --workspace --all-features --release`. The desktop window is for Windows and macOS; Linux is a core-test host.
+## Local validation (no hosted CI)
+Rust 1.89 or newer. See docs/LOCAL-BUILD.md. The lock is derived from the source release's resolution, with workspace packages and dependencies adapted; it has not been checked by Cargo in this environment. Run local locked checks before distributing. Windows x64 and macOS ARM64 are release targets; Linux is a core-test host.
 
-Set unique `NATIVE_APP_DATA_NAME`, `NATIVE_RELEASE_ROOT` (HTTPS release root) and `NATIVE_UPDATE_PUBLIC_KEY` (64 hexadecimal characters, public verification key only) at build time before integrating the updater. Without configuration, remote checks fail closed. The standalone installation library is not a macOS bundle installer; real production code-signing policy and product-specific packaging must be supplied by the integrator. The GUI does not automatically run the updater.
+The desktop update button is wired to the extracted worker, but installation is disabled until the project owner supplies its own build-time configuration and trusted key. No startup check is enabled in this starter. Use a distinct application data directory, bundle identifier, release endpoint and signing identity for every downstream application. Change display labels and product asset filenames consistently if rebranding.
 
-This is the first extracted snapshot. CI and a committed dependency lock are required before reuse as a verified production foundation.
+This adaptation is source-complete for the selected common modules, not a tested release. No Actions run or package publication is requested or initiated.

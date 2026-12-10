@@ -63,7 +63,10 @@ impl Settings {
             .ok_or_else(|| invalid("settings require a parent directory"))?;
         match fs::symlink_metadata(path) {
             Ok(meta) if !meta.file_type().is_file() => return Err(invalid("settings must be a regular file")),
-            Ok(_) => (),
+            Ok(_) => {
+                // Refuse to overwrite damaged settings, and avoid unchanged writes.
+                if Self::load(path)?.fields == self.fields { return Ok(()); }
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => (),
             Err(e) => return Err(e),
         }
@@ -132,6 +135,8 @@ mod tests {
         let mut settings = Settings::default();
         settings.set("large", Value::String("x".repeat(MAX_SETTINGS_BYTES as usize)));
         assert!(settings.save(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"invalid");
+        assert!(Settings::default().save(&path).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"invalid");
     }
 }
