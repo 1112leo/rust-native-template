@@ -39,8 +39,10 @@ codesign --verify --deep --strict "$app"
 "${PYTHON:-python3}" -m venv "$work/venv"
 "$work/venv/bin/pip" install --disable-pip-version-check 'dmgbuild==1.6.7'
 cp "$root/packaging/macos/dmg-settings.conf" "$work/settings.py"
+swift "$root/packaging/macos/dmg-background.swift" "$work/background.png"
 image="$work/Native-macos-arm64.dmg"
-"$work/venv/bin/dmgbuild" -s "$work/settings.py" -D "app=$app" 'Native Template' "$image"
+"$work/venv/bin/dmgbuild" -s "$work/settings.py" -D "app=$app" \
+    -D "background=$work/background.png" 'Native Template' "$image"
 
 hdiutil verify "$image"
 mkdir "$mount"
@@ -48,6 +50,7 @@ hdiutil attach -readonly -nobrowse -mountpoint "$mount" "$image" -quiet
 mounted=1
 test "$(readlink "$mount/Applications")" = /Applications
 test -s "$mount/.DS_Store"
+cmp "$work/background.png" "$mount/.background.png"
 codesign --verify --deep --strict "$mount/Native Template.app"
 diff -qr "$app" "$mount/Native Template.app"
 hdiutil detach "$mount" -quiet
