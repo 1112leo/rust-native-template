@@ -1,0 +1,27 @@
+[package]
+name = "native-app-update"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+https = ["dep:ureq"]
+
+[dependencies]
+native-app-lifecycle = { path = "../lifecycle" }
+ed25519-dalek = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+semver = "1"
+sha2 = "0.10"
+tempfile = "3"
+zeroize = "1"
+ureq = { version = "3", default-features = false, features = ["rustls"], optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+zip = { version = "2.4.2", default-features = false, features = ["deflate"] }
+libc = "0.2"
+
+[dev-dependencies]
+zip = { version = "2.4.2", default-features = false, features = ["deflate"] }
